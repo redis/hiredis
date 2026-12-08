@@ -489,6 +489,24 @@ static int processBulkItem(redisReader *r) {
             /* Only continue when the buffer contains the entire bulk item. */
             bytelen += len+2; /* include \r\n */
             if (r->pos+bytelen <= r->len) {
+                /* Validate terminator position to prevent Win64/LLP64 integer truncation.
+                 * bytelen (unsigned long) is 32-bit on Win64, but len (long long) is 64-bit.
+                 * Check full 64-bit len directly to prevent OOB dereference when bytelen
+                 * wraps but pointer arithmetic uses full len value. */
+                if (len < 0 || len > (long long)(r->len - (size_t)(s - (char*)r->buf) - 2)) {
+                    /* Either negative length or terminator would be beyond buffer */
+                    __redisReaderSetError(r,REDIS_ERR_PROTOCOL,
+                            "Bulk string length invalid or exceeds buffer");
+                    return REDIS_ERR;
+                }
+                /* Now safe: len is positive and terminator is within bounds */
+                char *term = s + 2 + len;
+                if (term[0] != '\r' || term[1] != '\n') {
+                    __redisReaderSetError(r,REDIS_ERR_PROTOCOL,
+                            "Bulk string not properly terminated with CRLF");
+                    return REDIS_ERR;
+                }
+
                 if ((cur->type == REDIS_REPLY_VERB && len < 4) ||
                     (cur->type == REDIS_REPLY_VERB && s[5] != ':'))
                 {
