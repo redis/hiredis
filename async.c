@@ -532,8 +532,10 @@ static int __redisGetSubscribeCallback(redisAsyncContext *ac, redisReply *reply,
             }
         }
         sdsfree(sname);
-    } else {
-        /* Shift callback for pending command in subscribed context. */
+    } else if (reply->type != REDIS_REPLY_PUSH) {
+        /* Shift callback for pending command in subscribed context. A PUSH
+         * reply is never a command response, so a malformed short push must
+         * not consume a pending callback here. */
         __redisShiftCallback(&ac->sub.replies,dstcb);
     }
     return REDIS_OK;
