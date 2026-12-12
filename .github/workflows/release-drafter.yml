@@ -29,6 +29,6 @@ jobs:
           profile-region: us-east-1
           async: true
       # Drafts the next release notes as pull requests are merged into master
-      - uses: release-drafter/release-drafter@1a19e60e81a7e650d00a7de9277f87e439117ea # v7
+      - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7
         with:
           config-name: release-drafter-config.yml
