@@ -881,6 +881,8 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
             if (de != NULL) {
                 existcb = dictGetEntryVal(de);
                 cb.pending_subs = existcb->pending_subs + 1;
+            } else {
+                cb.pending_subs = 1;
             }
 
             ret = dictReplace(cbdict,sname,&cb);
