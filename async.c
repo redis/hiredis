@@ -596,6 +596,12 @@ void redisProcessCallbacks(redisAsyncContext *ac) {
         if (redisIsSpontaneousPushReply(reply)) {
             __redisRunPushCallback(ac, reply);
             c->reader->fn->freeObject(reply);
+
+            /* Proceed with free'ing when redisAsyncFree() was called. */
+            if (c->flags & REDIS_FREEING) {
+                __redisAsyncFree(ac);
+                return;
+            }
             continue;
         }
 
