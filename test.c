@@ -2467,8 +2467,21 @@ static void as_printerr(void) {
     assert(e); \
 } while (0);
 
+/* PUSH callback that frees the context */
+static void pushFreeCallback(redisAsyncContext *ac, void *reply)
+{
+    struct _astest *t = (struct _astest *)ac->data;
+    assert(t == &astest);
+    (void)reply;
+    t->counter++;
+    redisAsyncFree(ac);
+}
+
 static void test_async_polling(struct config config) {
     int status;
+    int major;
+    redisContext *other;
+    redisReply *reply;
     redisAsyncContext *c;
     struct config defaultconfig = config;
 
@@ -2562,6 +2575,38 @@ static void test_async_polling(struct config config) {
     assert(astest.connects == 1);
     assert(astest.disconnects == 1);
     test_cond(astest.pongs == 1);
+
+    /* Test freeing the context from the PUSH callback. Like in a reply
+     * callback, the context is free'd once the callback returns. */
+    other = do_connect(config);
+    get_redis_version(other, &major, NULL);
+    if (major >= 6) {
+        test("Async free from the PUSH callback: ");
+        c = do_aconnect(config, ASTEST_CONNECT);
+        while(astest.connected == 0)
+            redisPollTick(c, 0.1);
+        redisAsyncSetPushCallback(c, pushFreeCallback);
+        /* Track a key in the database that do_connect() selects */
+        status = redisAsyncCommand(c, NULL, NULL, "HELLO 3");
+        assert(status == REDIS_OK);
+        status = redisAsyncCommand(c, NULL, NULL, "CLIENT TRACKING ON");
+        assert(status == REDIS_OK);
+        status = redisAsyncCommand(c, NULL, NULL, "SELECT 9");
+        assert(status == REDIS_OK);
+        status = redisAsyncCommand(c, commandCallback, NULL, "GET key:push-free");
+        assert(status == REDIS_OK);
+        while(astest.counter == 0)
+            redisPollTick(c, 0.1);
+        /* The invalidation is the only message that the context gets now */
+        reply = redisCommand(other, "SET key:push-free 1");
+        assert(reply != NULL && reply->type == REDIS_REPLY_STATUS);
+        freeReplyObject(reply);
+        while(astest.ac && astest.counter == 1)
+            redisPollTick(c, 0.1);
+        assert(astest.counter == 2);
+        test_cond(astest.ac == NULL && astest.disconnects == 1);
+    }
+    disconnect(other, 0);
 }
 /* End of Async polling_adapter driven tests */
 
