@@ -2417,6 +2417,15 @@ static void commandCallback(struct redisAsyncContext *ac, void* _reply, void* _p
     }
 }
 
+/* Counts the subscribe and unsubscribe confirmations of a subscription */
+static void subscribeCountCallback(struct redisAsyncContext *ac, void* _reply, void* _privdata)
+{
+    int *confirmations = (int*)_privdata;
+    (void)ac;
+    if (_reply != NULL)
+        (*confirmations)++;
+}
+
 static redisAsyncContext *do_aconnect(struct config config, astest_no testno)
 {
     redisOptions options = {0};
@@ -2469,6 +2478,7 @@ static void as_printerr(void) {
 
 static void test_async_polling(struct config config) {
     int status;
+    int confirmations;
     redisAsyncContext *c;
     struct config defaultconfig = config;
 
@@ -2519,6 +2529,25 @@ static void test_async_polling(struct config config) {
     while(astest.ac)
         redisPollTick(c, 0.1);
     test_cond(astest.pongs == 1);
+
+    /* A channel that follows a repeated one in the same SUBSCRIBE must not
+     * inherit its number of pending confirmations. */
+    test("Async SUBSCRIBE with a repeated channel, then UNSUBSCRIBE: ");
+    c = do_aconnect(config, ASTEST_CONNECT);
+    while(astest.connected == 0)
+        redisPollTick(c, 0.1);
+    confirmations = 0;
+    status = redisAsyncCommand(c, subscribeCountCallback, &confirmations, "SUBSCRIBE a a b");
+    assert(status == REDIS_OK);
+    status = redisAsyncCommand(c, NULL, NULL, "UNSUBSCRIBE b");
+    assert(status == REDIS_OK);
+    status = redisAsyncCommand(c, NULL, NULL, "UNSUBSCRIBE a");
+    assert(status == REDIS_OK);
+    /* three subscribe and two unsubscribe confirmations */
+    while(confirmations < 5)
+        redisPollTick(c, 0.1);
+    test_cond(!(c->c.flags & REDIS_SUBSCRIBED));
+    redisAsyncFree(c);
 
     /* Test a ping/pong after connection that didn't time out.
      * see https://github.com/redis/hiredis/issues/945
