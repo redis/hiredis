@@ -97,6 +97,9 @@ typedef intptr_t ssize_t;
 #define REDIS_PREFER_IPV4 0x800
 #define REDIS_PREFER_IPV6 0x1000
 
+/* Deliver unmatched (P)UNSUBSCRIBE replies to the command callback. */
+#define REDIS_UNSUBSCRIBE_CALLBACK 0x2000
+
 #define REDIS_KEEPALIVE_INTERVAL 15 /* seconds */
 
 /* number of times we retry to connect in the case of EADDRNOTAVAIL and
@@ -166,6 +169,7 @@ struct redisSsl;
 #define REDIS_OPT_PREFER_IPV6 0x40       /* Prefer IPv6 in DNS lookups. */
 #define REDIS_OPT_PREFER_IP_UNSPEC (REDIS_OPT_PREFER_IPV4 | REDIS_OPT_PREFER_IPV6)
 #define REDIS_OPT_SET_SOCK_CLOEXEC 0x80  /* Set SOCK_CLOEXEC on socket file descriptor. */
+#define REDIS_OPT_UNSUBSCRIBE_CALLBACK 0x100 /* Async callback for unmatched (P)UNSUBSCRIBE replies. */
 
 /* In Unix systems a file descriptor is a regular signed int, with -1
  * representing an invalid descriptor. In Windows it is a SOCKET

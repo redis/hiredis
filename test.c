@@ -25,6 +25,7 @@
 
 #include "hiredis.h"
 #include "async.h"
+#include "async_private.h"
 #include "adapters/poll.h"
 #ifdef HIREDIS_TEST_SSL
 #include "hiredis_ssl.h"
@@ -1877,6 +1878,88 @@ static void test_throughput(struct config config) {
 //     redisFree(c);
 // }
 
+static const struct {
+    const char *callback, *kind, *name;
+    int count, subscribed;
+} pubsub_replies[] = {
+    {"first",   "subscribe",    "A",  1, 1},
+    {"missing", "unsubscribe",  "B",  1, 1},
+    {"second",  "subscribe",    "B",  2, 1},
+    {"first",   "message",      "A", -1, 1},
+    {"pattern", "punsubscribe", "X",  2, 1},
+    {"second",  "unsubscribe",  "B",  1, 1},
+    {"batch",   "unsubscribe",  "B",  1, 1},
+    {"first",   "unsubscribe",  "A",  0, 1},
+    {"batch",   "unsubscribe",  "Z",  0, 1},
+    {"empty",   "punsubscribe", NULL, 0, 0},
+    {"ping",    "PONG",         NULL, 0, 0}
+};
+
+static void pubsub_reply_cb(redisAsyncContext *ac, void *r, void *privdata) {
+    redisReply *reply = r;
+    size_t *step = ac->data;
+    size_t i = (*step)++;
+    assert(reply != NULL && i < sizeof(pubsub_replies)/sizeof(pubsub_replies[0]));
+    assert(strcmp(privdata,pubsub_replies[i].callback) == 0);
+    assert(!!(ac->c.flags & REDIS_SUBSCRIBED) == pubsub_replies[i].subscribed);
+    if (reply->type == REDIS_REPLY_STATUS) {
+        assert(strcmp(reply->str,pubsub_replies[i].kind) == 0);
+        return;
+    }
+    assert(reply->elements == 3 && strcmp(reply->element[0]->str,pubsub_replies[i].kind) == 0);
+    if (pubsub_replies[i].name)
+        assert(strcmp(reply->element[1]->str,pubsub_replies[i].name) == 0);
+    else
+        assert(reply->element[1]->type == REDIS_REPLY_NIL);
+    if (pubsub_replies[i].count >= 0)
+        assert(reply->element[2]->integer == pubsub_replies[i].count);
+    else
+        assert(strcmp(reply->element[2]->str,"hi") == 0);
+}
+
+static void test_unsubscribe_callbacks(void) {
+    test("Dispatch unmatched unsubscribe replies in command order: ");
+    redisOptions options = {0};
+    options.type = REDIS_CONN_USERFD;
+    options.endpoint.fd = REDIS_INVALID_FD;
+    options.options = REDIS_OPT_UNSUBSCRIBE_CALLBACK;
+    redisAsyncContext *ac = redisAsyncConnectWithOptions(&options);
+    size_t step = 0;
+    assert(ac != NULL && !ac->err);
+    ac->data = &step;
+    /* The isolated acknowledgment must not use the later subscription to B. */
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"first","SUBSCRIBE A");
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"missing","UNSUBSCRIBE B");
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"second","SUBSCRIBE B");
+    const char *first = "*3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n";
+    const char *missing = "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n";
+    redisReaderFeed(ac->c.reader,first,strlen(first));
+    redisProcessCallbacks(ac);
+    redisReaderFeed(ac->c.reader,missing,strlen(missing));
+    redisProcessCallbacks(ac);
+    assert(step == 2);
+
+    /* Deliver the message and all remaining replies in a single read. */
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"pattern","PUNSUBSCRIBE X");
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"batch","UNSUBSCRIBE B B A Z");
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"empty","PUNSUBSCRIBE");
+    redisAsyncCommand(ac,pubsub_reply_cb,(void*)"ping","PING");
+    const char *batch =
+        "*3\r\n$9\r\nsubscribe\r\n$1\r\nB\r\n:2\r\n"
+        "*3\r\n$7\r\nmessage\r\n$1\r\nA\r\n$2\r\nhi\r\n"
+        "*3\r\n$12\r\npunsubscribe\r\n$1\r\nX\r\n:2\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nA\r\n:0\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nZ\r\n:0\r\n"
+        "*3\r\n$12\r\npunsubscribe\r\n$-1\r\n:0\r\n"
+        "+PONG\r\n";
+    redisReaderFeed(ac->c.reader,batch,strlen(batch));
+    redisProcessCallbacks(ac);
+    test_cond(step == sizeof(pubsub_replies)/sizeof(pubsub_replies[0]));
+    redisAsyncFree(ac);
+}
+
 #ifdef HIREDIS_TEST_ASYNC
 
 #pragma GCC diagnostic ignored "-Woverlength-strings"   /* required on gcc 4.8.x due to assert statements */
@@ -2745,6 +2828,7 @@ int main(int argc, char **argv) {
 
     test_format_commands();
     test_reply_reader();
+    test_unsubscribe_callbacks();
     test_blocking_connection_errors();
     test_free_null();
 #ifdef __linux__
