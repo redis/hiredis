@@ -160,6 +160,7 @@ There are several flags you may set in the `redisOptions` struct to change defau
 | REDIS\_OPT\_PREFER\_IPV4<br>REDIS\_OPT\_PREFER_IPV6<br>REDIS\_OPT\_PREFER\_IP\_UNSPEC | Informs hiredis to either prefer IPv4 or IPv6 when invoking [getaddrinfo](https://man7.org/linux/man-pages/man3/gai_strerror.3.html).  `REDIS_OPT_PREFER_IP_UNSPEC` will cause hiredis to specify `AF_UNSPEC` in the getaddrinfo call, which means both IPv4 and IPv6 addresses will be searched simultaneously.<br>Hiredis prefers IPv4 by default. |
 | REDIS\_OPT\_NO\_PUSH\_AUTOFREE | Tells hiredis to not install the default RESP3 PUSH handler (which just intercepts and frees the replies).  This is useful in situations where you want to process these messages in-band. |
 | REDIS\_OPT\_NOAUTOFREEREPLIES | **ASYNC**: tells hiredis not to automatically invoke `freeReplyObject` after executing the reply callback. |
+| REDIS\_OPT\_UNSUBSCRIBE\_CALLBACK | **ASYNC**: Deliver unmatched `UNSUBSCRIBE` and `PUNSUBSCRIBE` acknowledgments to the command callback. |
 | REDIS\_OPT\_NOAUTOFREE | **ASYNC**: Tells hiredis not to automatically free the `redisAsyncContext` on connection/communication failure, but only if the user makes an explicit call to `redisAsyncDisconnect` or `redisAsyncFree` |
 
 *Note: A `redisContext` is not thread-safe.*
@@ -539,13 +540,30 @@ valid for the duration of the callback.
 
 All pending callbacks are called with a `NULL` reply when the context encountered an error.
 
-For every command issued, with the exception of **SUBSCRIBE** and **PSUBSCRIBE**, the callback is
-called exactly once.  Even if the context object id disconnected or deleted, every pending callback
-will be called with a `NULL` reply.
+Except for the subscription commands below, each command calls its callback exactly once.
+If the context is disconnected or freed, each pending callback receives a `NULL` reply.
 
 For **SUBSCRIBE** and **PSUBSCRIBE**, the callbacks may be called repeatedly until an `unsubscribe`
 message arrives.  This will be the last invocation of the callback. In case of error, the callbacks
 may receive a final `NULL` reply instead.
+
+The async API accepts **UNSUBSCRIBE** and **PUNSUBSCRIBE** only while the connection is in
+subscribed mode. Otherwise it returns `REDIS_ERR` without sending the command.
+Each active channel or pattern receives its acknowledgment through its subscription callback.
+If all names match, hiredis never queues the unsubscribe command callback, even for cleanup.
+
+By default, hiredis ignores unmatched acknowledgments. Set
+`options.options |= REDIS_OPT_UNSUBSCRIBE_CALLBACK` before `redisAsyncConnectWithOptions` to
+receive each one through the unsubscribe command callback. This includes the nil name in
+the reply to `PUNSUBSCRIBE` without arguments when only channels are subscribed.
+
+For example, with only `A` subscribed, `UNSUBSCRIBE A A B` calls the subscription callback
+for the first `A`. With the option enabled, the command callback then receives the second
+`A` and `B`, in that order. If the context is freed with unmatched replies still pending,
+the command callback receives one final `NULL` reply.
+
+The reply count reports remaining subscriptions. To manage the lifetime of `privdata`,
+track acknowledgments across both callbacks or use data that lives as long as the connection.
 
 ### Disconnecting
 

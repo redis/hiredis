@@ -56,6 +56,13 @@
 int __redisAppendCommand(redisContext *c, const char *cmd, size_t len);
 void __redisSetError(redisContext *c, int type, const char *str);
 
+/* A pipelined SUBSCRIBE can create an entry before an earlier UNSUBSCRIBE
+ * for the same name is acknowledged. */
+typedef struct {
+    redisCallback cb;
+    int active;
+} redisSubscription;
+
 /* Functions managing dictionary of callbacks for pub/sub. */
 static unsigned int callbackHash(const void *key) {
     return dictGenHashFunction((const unsigned char *)key,
@@ -64,7 +71,7 @@ static unsigned int callbackHash(const void *key) {
 
 static void *callbackValDup(void *privdata, const void *src) {
     ((void) privdata);
-    redisCallback *dup;
+    redisSubscription *dup;
 
     dup = hi_malloc(sizeof(*dup));
     if (dup == NULL)
@@ -193,6 +200,9 @@ redisAsyncContext *redisAsyncConnectWithOptions(const redisOptions *options) {
 
     /* Set any configured async push handler */
     redisAsyncSetPushCallback(ac, myOptions.async_push_cb);
+
+    if (myOptions.options & REDIS_OPT_UNSUBSCRIBE_CALLBACK)
+        ac->c.flags |= REDIS_UNSUBSCRIBE_CALLBACK;
 
     __redisAsyncCopyError(ac);
     return ac;
@@ -374,16 +384,20 @@ static void __redisAsyncFree(redisAsyncContext *ac) {
     /* Run subscription callbacks with NULL reply */
     if (ac->sub.channels) {
         dictInitIterator(&it,ac->sub.channels);
-        while ((de = dictNext(&it)) != NULL)
-            __redisRunCallback(ac,dictGetEntryVal(de),NULL);
+        while ((de = dictNext(&it)) != NULL) {
+            redisSubscription *sub = dictGetEntryVal(de);
+            __redisRunCallback(ac,&sub->cb,NULL);
+        }
 
         dictRelease(ac->sub.channels);
     }
 
     if (ac->sub.patterns) {
         dictInitIterator(&it,ac->sub.patterns);
-        while ((de = dictNext(&it)) != NULL)
-            __redisRunCallback(ac,dictGetEntryVal(de),NULL);
+        while ((de = dictNext(&it)) != NULL) {
+            redisSubscription *sub = dictGetEntryVal(de);
+            __redisRunCallback(ac,&sub->cb,NULL);
+        }
 
         dictRelease(ac->sub.patterns);
     }
@@ -463,14 +477,17 @@ void redisAsyncDisconnect(redisAsyncContext *ac) {
 
     /** unset the auto-free flag here, because disconnect undoes this */
     c->flags &= ~REDIS_NO_AUTO_FREE;
-    if (!(c->flags & REDIS_IN_CALLBACK) && ac->replies.head == NULL)
+    if (!(c->flags & REDIS_IN_CALLBACK) && ac->replies.head == NULL &&
+        ac->sub.replies.head == NULL)
         __redisAsyncDisconnect(ac);
 }
+
+static int redisIsSubscribeReply(redisReply *reply);
 
 static int __redisGetSubscribeCallback(redisAsyncContext *ac, redisReply *reply, redisCallback *dstcb) {
     redisContext *c = &(ac->c);
     dict *callbacks;
-    redisCallback *cb = NULL;
+    redisSubscription *sub = NULL;
     dictEntry *de;
     int pvariant;
     char *stype;
@@ -479,7 +496,8 @@ static int __redisGetSubscribeCallback(redisAsyncContext *ac, redisReply *reply,
     /* Match reply with the expected format of a pushed message.
      * The type and number of elements (3 to 4) are specified at:
      * https://redis.io/docs/latest/develop/interact/pubsub/#format-of-pushed-messages */
-    if ((reply->type == REDIS_REPLY_ARRAY && !(c->flags & REDIS_SUPPORTS_PUSH) && reply->elements >= 3) ||
+    if ((reply->type == REDIS_REPLY_ARRAY && !(c->flags & REDIS_SUPPORTS_PUSH) &&
+         reply->elements >= 3 && redisIsSubscribeReply(reply)) ||
         reply->type == REDIS_REPLY_PUSH) {
         assert(reply->element[0]->type == REDIS_REPLY_STRING);
         stype = reply->element[0]->str;
@@ -495,22 +513,36 @@ static int __redisGetSubscribeCallback(redisAsyncContext *ac, redisReply *reply,
             sname = sdsnewlen(reply->element[1]->str,reply->element[1]->len);
             if (sname == NULL) goto oom;
 
-            if ((de = dictFind(callbacks,sname)) != NULL) {
-                cb = dictGetEntryVal(de);
-                memcpy(dstcb,cb,sizeof(*dstcb));
-            }
+            if ((de = dictFind(callbacks,sname)) != NULL)
+                sub = dictGetEntryVal(de);
         }
 
-        /* If this is an subscribe reply decrease pending counter. */
         if (strcasecmp(stype+pvariant,"subscribe") == 0) {
-            assert(cb != NULL);
-            cb->pending_subs -= 1;
+            assert(sub != NULL);
+            sub->cb.pending_subs -= 1;
+            sub->active = 1;
+        }
+        if (sub && sub->active)
+            *dstcb = sub->cb;
 
-        } else if (strcasecmp(stype+pvariant,"unsubscribe") == 0) {
-            if (cb == NULL)
-                ac->sub.pending_unsubs -= 1;
-            else if (cb->pending_subs == 0)
+        if (strcasecmp(stype+pvariant,"unsubscribe") == 0) {
+            if (!sub || !sub->active) {
+                redisCallback *unsub = ac->sub.replies.head;
+                if (ac->sub.pending_unsubs > 0)
+                    ac->sub.pending_unsubs--;
+                /* In the reply queue this counts unmatched replies left for
+                 * one command. Regular commands have a count of zero. */
+                if (unsub && unsub->unsubscribe_sent) {
+                    dstcb->fn = unsub->fn;
+                    dstcb->privdata = unsub->privdata;
+                    if (--unsub->unsubscribe_sent == 0)
+                        __redisShiftCallback(&ac->sub.replies,NULL);
+                }
+            } else if (sub->cb.pending_subs == 0) {
                 dictDelete(callbacks,sname);
+            } else {
+                sub->active = 0;
+            }
 
             /* If this was the last unsubscribe message, revert to
              * non-subscribe mode. */
@@ -577,7 +609,7 @@ void redisProcessCallbacks(redisAsyncContext *ac) {
             /* When the connection is being disconnected and there are
              * no more replies, this is the cue to really disconnect. */
             if (c->flags & REDIS_DISCONNECTING && sdslen(c->obuf) == 0
-                && ac->replies.head == NULL) {
+                && ac->replies.head == NULL && ac->sub.replies.head == NULL) {
                 __redisAsyncDisconnect(ac);
                 return;
             }
@@ -828,6 +860,16 @@ static const char *nextArgument(const char *start, const char **str, size_t *len
     return p+2+(*len)+2;
 }
 
+/* Only undo marks made by this command, preserving earlier pipelined requests. */
+static void finishUnsubscribe(redisCallback *marked, int sent) {
+    while (marked) {
+        redisCallback *next = marked->next;
+        marked->unsubscribe_sent = sent;
+        marked->next = NULL;
+        marked = next;
+    }
+}
+
 /* Helper function for the redisAsyncCommand* family of functions. Writes a
  * formatted command to the output buffer and registers the provided callback
  * function with the context. */
@@ -837,7 +879,8 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
     struct dict *cbdict;
     dictIterator it;
     dictEntry *de;
-    redisCallback *existcb;
+    redisSubscription *existing;
+    redisCallback *marked = NULL;
     int pvariant, hasnext;
     const char *cstr, *astr;
     size_t clen, alen;
@@ -849,6 +892,7 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
     if (c->flags & (REDIS_DISCONNECTING | REDIS_FREEING)) return REDIS_ERR;
 
     /* Setup callback */
+    cb.next = NULL;
     cb.fn = fn;
     cb.privdata = privdata;
     cb.pending_subs = 1;
@@ -876,14 +920,15 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
             else
                 cbdict = ac->sub.channels;
 
+            redisSubscription sub = {cb, 0};
             de = dictFind(cbdict,sname);
-
             if (de != NULL) {
-                existcb = dictGetEntryVal(de);
-                cb.pending_subs = existcb->pending_subs + 1;
+                existing = dictGetEntryVal(de);
+                sub.cb.pending_subs += existing->cb.pending_subs;
+                sub.active = existing->active;
             }
 
-            ret = dictReplace(cbdict,sname,&cb);
+            ret = dictReplace(cbdict,sname,&sub);
 
             if (ret == 0) sdsfree(sname);
         }
@@ -892,11 +937,17 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
          * subscribed to one or more channels or patterns. */
         if (!(c->flags & REDIS_SUBSCRIBED)) return REDIS_ERR;
 
+        /* Reserve the write before committing any subscription changes. */
+        sds obuf = sdsMakeRoomFor(c->obuf,len);
+        if (obuf == NULL) goto oom;
+        c->obuf = obuf;
+
         if (pvariant)
             cbdict = ac->sub.patterns;
         else
             cbdict = ac->sub.channels;
 
+        int unmatched = 0;
         if (hasnext) {
             /* Send an unsubscribe with specific channels/patterns.
              * Bookkeeping the number of expected replies */
@@ -906,40 +957,38 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
                     goto oom;
 
                 de = dictFind(cbdict,sname);
-                if (de != NULL) {
-                    existcb = dictGetEntryVal(de);
-                    if (existcb->unsubscribe_sent == 0)
-                        existcb->unsubscribe_sent = 1;
-                    else
-                        /* Already sent, reply to be ignored */
-                        ac->sub.pending_unsubs += 1;
+                existing = de ? dictGetEntryVal(de) : NULL;
+                if (existing && !existing->cb.unsubscribe_sent) {
+                    existing->cb.unsubscribe_sent = 1;
+                    existing->cb.next = marked;
+                    marked = &existing->cb;
                 } else {
-                    /* Not subscribed to, reply to be ignored */
-                    ac->sub.pending_unsubs += 1;
+                    unmatched++;
                 }
                 sdsfree(sname);
             }
         } else {
-            /* Send an unsubscribe without specific channels/patterns.
-             * Bookkeeping the number of expected replies */
-            int no_subs = 1;
+            /* Redis returns one reply with a nil name for an empty set. */
+            unmatched = 1;
             dictInitIterator(&it,cbdict);
             while ((de = dictNext(&it)) != NULL) {
-                existcb = dictGetEntryVal(de);
-                if (existcb->unsubscribe_sent == 0) {
-                    existcb->unsubscribe_sent = 1;
-                    no_subs = 0;
+                existing = dictGetEntryVal(de);
+                if (existing->cb.unsubscribe_sent == 0) {
+                    existing->cb.unsubscribe_sent = 1;
+                    unmatched = 0;
                 }
             }
-            /* Unsubscribing to all channels/patterns, where none is
-             * subscribed to, results in a single reply to be ignored. */
-            if (no_subs == 1)
-                ac->sub.pending_unsubs += 1;
         }
 
-        /* (P)UNSUBSCRIBE does not have its own response: every channel or
-         * pattern that is unsubscribed will receive a message. This means we
-         * should not append a callback function for this command. */
+        /* Matched replies use the subscription callback. Queue one callback
+         * per command for the remaining replies, in command order. */
+        if (unmatched && (c->flags & REDIS_UNSUBSCRIBE_CALLBACK)) {
+            cb.unsubscribe_sent = unmatched;
+            if (__redisPushCallback(&ac->sub.replies,&cb) != REDIS_OK)
+                goto oom;
+        }
+        finishUnsubscribe(marked,1);
+        ac->sub.pending_unsubs += unmatched;
     } else if (strncasecmp(cstr,"monitor\r\n",9) == 0) {
         /* Set monitor flag and push callback */
         c->flags |= REDIS_MONITORING;
@@ -962,6 +1011,7 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
 
     return REDIS_OK;
 oom:
+    finishUnsubscribe(marked,0);
     __redisSetError(&(ac->c), REDIS_ERR_OOM, "Out of memory");
     __redisAsyncCopyError(ac);
     return REDIS_ERR;
