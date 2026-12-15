@@ -74,7 +74,40 @@ ELSEIF(CMAKE_SYSTEM_NAME MATCHES "SunOS")
     TARGET_LINK_LIBRARIES(hiredis PUBLIC socket)
 ENDIF()
 
-TARGET_INCLUDE_DIRECTORIES(hiredis PUBLIC $<INSTALL_INTERFACE:include> $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
+# The installed headers live in include/hiredis, so consumers include them
+# as <hiredis/hiredis.h>. In the build tree the headers sit in the source
+# directory itself, which only allows <hiredis.h>. Generate forwarding
+# headers under ${CMAKE_CURRENT_BINARY_DIR}/include/hiredis so that the
+# installed include style also works for FetchContent/add_subdirectory
+# consumers, whatever the source directory is called.
+SET(hiredis_public_headers
+    hiredis.h read.h sds.h async.h alloc.h sockcompat.h)
+FILE(GLOB hiredis_adapter_headers
+    RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/adapters/*.h")
+FOREACH(header IN LISTS hiredis_public_headers hiredis_adapter_headers ITEMS hiredis_ssl.h)
+    SET(forwarding_header
+        "${CMAKE_CURRENT_BINARY_DIR}/include/hiredis/${header}")
+    GET_FILENAME_COMPONENT(forwarding_dir "${forwarding_header}" DIRECTORY)
+    FILE(MAKE_DIRECTORY "${forwarding_dir}")
+    SET(forwarding_content
+        "#pragma once\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/${header}\"\n")
+    SET(existing_content "")
+    IF(EXISTS "${forwarding_header}")
+        FILE(READ "${forwarding_header}" existing_content)
+    ENDIF()
+    IF(NOT existing_content STREQUAL forwarding_content)
+        FILE(WRITE "${forwarding_header}" "${forwarding_content}")
+    ENDIF()
+ENDFOREACH()
+
+# The source directory stays on the include path for backwards
+# compatibility with the <hiredis.h> include style.
+TARGET_INCLUDE_DIRECTORIES(hiredis PUBLIC
+    $<INSTALL_INTERFACE:include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 
 CONFIGURE_FILE(hiredis.pc.in hiredis.pc @ONLY)
 
@@ -126,7 +159,7 @@ if (ENABLE_NUGET)
         DESTINATION build/native)
 endif()
 
-INSTALL(FILES hiredis.h read.h sds.h async.h alloc.h sockcompat.h
+INSTALL(FILES ${hiredis_public_headers}
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/hiredis)
 
 INSTALL(DIRECTORY adapters
@@ -187,6 +220,10 @@ IF(ENABLE_SSL)
         SET_TARGET_PROPERTIES(hiredis_ssl
             PROPERTIES COMPILE_FLAGS /Z7)
     ENDIF()
+    TARGET_INCLUDE_DIRECTORIES(hiredis_ssl PUBLIC
+        $<INSTALL_INTERFACE:include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
     TARGET_LINK_LIBRARIES(hiredis_ssl PRIVATE OpenSSL::SSL)
     IF(WIN32)
         TARGET_LINK_LIBRARIES(hiredis_ssl PRIVATE hiredis)
