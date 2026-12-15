@@ -86,7 +86,17 @@ FILE(GLOB hiredis_adapter_headers
     RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/adapters/*.h")
-FOREACH(header IN LISTS hiredis_public_headers hiredis_adapter_headers ITEMS hiredis_ssl.h)
+SET(hiredis_forwarding_headers
+    ${hiredis_public_headers} ${hiredis_adapter_headers})
+# The SSL header is only installed when SSL support is built, so only
+# forward it then; otherwise a build-tree consumer could pass a feature
+# check for the SSL API and then fail to link.
+IF(ENABLE_SSL)
+    LIST(APPEND hiredis_forwarding_headers hiredis_ssl.h)
+ELSE()
+    FILE(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/include/hiredis/hiredis_ssl.h")
+ENDIF()
+FOREACH(header IN LISTS hiredis_forwarding_headers)
     SET(forwarding_header
         "${CMAKE_CURRENT_BINARY_DIR}/include/hiredis/${header}")
     GET_FILENAME_COMPONENT(forwarding_dir "${forwarding_header}" DIRECTORY)
