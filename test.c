@@ -25,7 +25,6 @@
 
 #include "hiredis.h"
 #include "async.h"
-#include "async_private.h"
 #include "adapters/poll.h"
 #ifdef HIREDIS_TEST_SSL
 #include "hiredis_ssl.h"
@@ -36,6 +35,7 @@
 #endif
 #include "net.h"
 #include "win32.h"
+#include "async_private.h"
 
 enum connection_type {
     CONN_TCP,
@@ -1878,7 +1878,7 @@ static void test_throughput(struct config config) {
 //     redisFree(c);
 // }
 
-static const struct {
+static const struct pubsub_reply {
     const char *callback, *kind, *name;
     int count, subscribed;
 } pubsub_replies[] = {
@@ -1899,65 +1899,165 @@ static void pubsub_reply_cb(redisAsyncContext *ac, void *r, void *privdata) {
     redisReply *reply = r;
     size_t *step = ac->data;
     size_t i = (*step)++;
-    assert(reply != NULL && i < sizeof(pubsub_replies)/sizeof(pubsub_replies[0]));
-    assert(strcmp(privdata,pubsub_replies[i].callback) == 0);
-    assert(!!(ac->c.flags & REDIS_SUBSCRIBED) == pubsub_replies[i].subscribed);
+    if (!reply || i >= sizeof(pubsub_replies)/sizeof(pubsub_replies[0]))
+        redisTestPanic("Unexpected Pub/Sub callback");
+    const struct pubsub_reply *expected = &pubsub_replies[i];
+    if (strcmp(privdata,expected->callback) ||
+        !!(ac->c.flags & REDIS_SUBSCRIBED) != expected->subscribed)
+        redisTestPanic("Wrong callback or subscription state");
     if (reply->type == REDIS_REPLY_STATUS) {
-        assert(strcmp(reply->str,pubsub_replies[i].kind) == 0);
+        if (strcmp(reply->str,expected->kind)) redisTestPanic("Unexpected status");
         return;
     }
-    assert(reply->elements == 3 && strcmp(reply->element[0]->str,pubsub_replies[i].kind) == 0);
-    if (pubsub_replies[i].name)
-        assert(strcmp(reply->element[1]->str,pubsub_replies[i].name) == 0);
-    else
-        assert(reply->element[1]->type == REDIS_REPLY_NIL);
-    if (pubsub_replies[i].count >= 0)
-        assert(reply->element[2]->integer == pubsub_replies[i].count);
-    else
-        assert(strcmp(reply->element[2]->str,"hi") == 0);
+    if (reply->elements != 3 || !reply->element[0]->str ||
+        strcmp(reply->element[0]->str,expected->kind))
+        redisTestPanic("Unexpected Pub/Sub reply");
+    redisReply *name = reply->element[1], *value = reply->element[2];
+    if (expected->name ? (!name->str || strcmp(name->str,expected->name)) :
+                         name->type != REDIS_REPLY_NIL)
+        redisTestPanic("Wrong channel or pattern");
+    if (expected->count >= 0) {
+        if (value->type != REDIS_REPLY_INTEGER || value->integer != expected->count)
+            redisTestPanic("Wrong subscription count");
+    } else if (!value->str || strcmp(value->str,"hi")) {
+        redisTestPanic("Wrong message payload");
+    }
 }
 
-static void test_unsubscribe_callbacks(void) {
-    test("Dispatch unmatched unsubscribe replies in command order: ");
+static void pubsub_feed(redisAsyncContext *ac, const char *data) {
+    if (redisReaderFeed(ac->c.reader,data,strlen(data)) != REDIS_OK)
+        redisTestPanic("Could not feed Pub/Sub replies");
+    redisProcessCallbacks(ac);
+}
+
+static redisAsyncContext *pubsub_context(int flags) {
     redisOptions options = {0};
     options.type = REDIS_CONN_USERFD;
     options.endpoint.fd = REDIS_INVALID_FD;
-    options.options = REDIS_OPT_UNSUBSCRIBE_CALLBACK;
+    options.options = flags;
     redisAsyncContext *ac = redisAsyncConnectWithOptions(&options);
+    if (!ac || ac->err) redisTestPanic("Could not create Pub/Sub context");
+    return ac;
+}
+
+static void *fail_callback_alloc(size_t size) {
+    return size == sizeof(redisCallback) ? NULL : malloc(size);
+}
+
+static void test_unsubscribe_oom(void) {
+    test("Failed unsubscribe callback allocation leaves subscriptions intact: ");
+    redisAsyncContext *ac = pubsub_context(REDIS_OPT_UNSUBSCRIBE_CALLBACK);
+    redisAsyncCommand(ac,NULL,NULL,"SUBSCRIBE A");
+    size_t len = sdslen(ac->c.obuf);
+    const char cmd[] = "*3\r\n$11\r\nUNSUBSCRIBE\r\n$1\r\nA\r\n$1\r\nB\r\n";
+    hiredisAllocFuncs alloc = {fail_callback_alloc,calloc,realloc,strdup,free};
+    hiredisSetAllocators(&alloc);
+    int ret = redisAsyncFormattedCommand(ac,NULL,NULL,cmd,sizeof(cmd)-1);
+    hiredisResetAllocators();
+
+    /* A must still count as a match on the next unsubscribe. */
+    test_cond(ret == REDIS_ERR && ac->err == REDIS_ERR_OOM && sdslen(ac->c.obuf) == len &&
+              redisAsyncCommand(ac,NULL,NULL,"UNSUBSCRIBE A") == REDIS_OK &&
+              !ac->sub.pending_unsubs && !ac->sub.replies.head);
+    redisAsyncFree(ac);
+}
+
+struct unsub_counts {
+    int replies, cancelled;
+};
+
+static void count_unsubscribe_cb(redisAsyncContext *ac, void *r, void *privdata) {
+    struct unsub_counts *counts = privdata;
+    (void)ac;
+    if (r) counts->replies++;
+    else counts->cancelled++;
+}
+
+static void test_unsubscribe_disconnect(int force) {
+    test(force ? "Free cancels a partial unsubscribe once: " :
+                 "Disconnect drains a partial unsubscribe across reads: ");
+    redisAsyncContext *ac = pubsub_context(REDIS_OPT_UNSUBSCRIBE_CALLBACK);
+    struct unsub_counts counts = {0};
+    struct privdata cleanup = {0};
+    ac->data = &cleanup;
+    ac->dataCleanup = free_privdata;
+    redisAsyncCommand(ac,NULL,NULL,"SUBSCRIBE A");
+    pubsub_feed(ac,">3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n");
+    redisAsyncCommand(ac,NULL,NULL,"LRANGE k 0 2");
+    redisAsyncCommand(ac,NULL,NULL,"PUNSUBSCRIBE");
+    redisAsyncCommand(ac,count_unsubscribe_cb,&counts,"UNSUBSCRIBE A");
+    redisAsyncCommand(ac,count_unsubscribe_cb,&counts,"UNSUBSCRIBE A B");
+    redisAsyncCommand(ac,NULL,NULL,"SUBSCRIBE A");
+    sdsclear(ac->c.obuf); /* Simulate a completed write. */
+    if (!force) redisAsyncDisconnect(ac);
+    if (cleanup.dtor_counter) redisTestPanic("Disconnected before the first reply");
+    pubsub_feed(ac,
+        "*3\r\n$1\r\nx\r\n$1\r\ny\r\n$1\r\nz\r\n"
+        ">3\r\n$12\r\npunsubscribe\r\n_\r\n:1\r\n"
+        ">3\r\n$11\r\nunsubscribe\r\n$1\r\nA\r\n:0\r\n"
+        ">3\r\n$11\r\nunsubscribe\r\n$1\r\nA\r\n:0\r\n");
+    if (cleanup.dtor_counter || counts.replies != 1 || counts.cancelled)
+        redisTestPanic("Expected one unmatched reply before disconnect");
+    if (force)
+        redisAsyncFree(ac);
+    else
+        pubsub_feed(ac,
+            ">3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:0\r\n"
+            ">3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n");
+    test_cond(cleanup.dtor_counter == 1 && counts.replies == (force ? 1 : 2) &&
+              counts.cancelled == force);
+}
+
+static void test_unsubscribe_callbacks(void) {
+    test("Ignore unmatched replies by default even with a later subscription: ");
+    redisAsyncContext *ac = pubsub_context(0);
+    struct unsub_counts counts = {0};
+    redisAsyncCommand(ac,NULL,NULL,"SUBSCRIBE A");
+    redisAsyncCommand(ac,count_unsubscribe_cb,&counts,"UNSUBSCRIBE B");
+    redisAsyncCommand(ac,count_unsubscribe_cb,&counts,"SUBSCRIBE B");
+    redisAsyncCommand(ac,NULL,NULL,"UNSUBSCRIBE A B");
+    pubsub_feed(ac,
+        "*3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n"
+        "*3\r\n$9\r\nsubscribe\r\n$1\r\nB\r\n:2\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nA\r\n:1\r\n"
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:0\r\n");
+    test_cond(counts.replies == 2 && !(ac->c.flags & REDIS_SUBSCRIBED));
+    redisAsyncFree(ac);
+
+    test("Dispatch unmatched unsubscribe replies in command order: ");
+    ac = pubsub_context(REDIS_OPT_UNSUBSCRIBE_CALLBACK);
     size_t step = 0;
-    assert(ac != NULL && !ac->err);
     ac->data = &step;
     /* The isolated acknowledgment must not use the later subscription to B. */
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"first","SUBSCRIBE A");
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"missing","UNSUBSCRIBE B");
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"second","SUBSCRIBE B");
-    const char *first = "*3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n";
-    const char *missing = "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n";
-    redisReaderFeed(ac->c.reader,first,strlen(first));
-    redisProcessCallbacks(ac);
-    redisReaderFeed(ac->c.reader,missing,strlen(missing));
-    redisProcessCallbacks(ac);
-    assert(step == 2);
+    pubsub_feed(ac,"*3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n");
+    pubsub_feed(ac,"*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n");
+    if (step != 2) redisTestPanic("Missing isolated unsubscribe callback");
 
     /* Deliver the message and all remaining replies in a single read. */
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"pattern","PUNSUBSCRIBE X");
+    redisAsyncCommand(ac,NULL,NULL,"PING");
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"batch","UNSUBSCRIBE B B A Z");
+    redisAsyncCommand(ac,NULL,NULL,"LRANGE k 0 2");
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"empty","PUNSUBSCRIBE");
     redisAsyncCommand(ac,pubsub_reply_cb,(void*)"ping","PING");
-    const char *batch =
+    pubsub_feed(ac,
         "*3\r\n$9\r\nsubscribe\r\n$1\r\nB\r\n:2\r\n"
         "*3\r\n$7\r\nmessage\r\n$1\r\nA\r\n$2\r\nhi\r\n"
         "*3\r\n$12\r\npunsubscribe\r\n$1\r\nX\r\n:2\r\n"
+        "*2\r\n$4\r\npong\r\n$0\r\n\r\n"
         "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n"
         "*3\r\n$11\r\nunsubscribe\r\n$1\r\nB\r\n:1\r\n"
         "*3\r\n$11\r\nunsubscribe\r\n$1\r\nA\r\n:0\r\n"
         "*3\r\n$11\r\nunsubscribe\r\n$1\r\nZ\r\n:0\r\n"
+        "*3\r\n$1\r\nx\r\n$1\r\ny\r\n$1\r\nz\r\n"
         "*3\r\n$12\r\npunsubscribe\r\n$-1\r\n:0\r\n"
-        "+PONG\r\n";
-    redisReaderFeed(ac->c.reader,batch,strlen(batch));
-    redisProcessCallbacks(ac);
-    test_cond(step == sizeof(pubsub_replies)/sizeof(pubsub_replies[0]));
+        "+PONG\r\n");
     redisAsyncFree(ac);
+    test_cond(step == sizeof(pubsub_replies)/sizeof(pubsub_replies[0]));
 }
 
 #ifdef HIREDIS_TEST_ASYNC
@@ -2828,7 +2928,10 @@ int main(int argc, char **argv) {
 
     test_format_commands();
     test_reply_reader();
+    test_unsubscribe_oom();
     test_unsubscribe_callbacks();
+    test_unsubscribe_disconnect(0);
+    test_unsubscribe_disconnect(1);
     test_blocking_connection_errors();
     test_free_null();
 #ifdef __linux__

@@ -547,16 +547,23 @@ For **SUBSCRIBE** and **PSUBSCRIBE**, the callbacks may be called repeatedly unt
 message arrives.  This will be the last invocation of the callback. In case of error, the callbacks
 may receive a final `NULL` reply instead.
 
-**UNSUBSCRIBE** and **PUNSUBSCRIBE** deliver each acknowledgment for an active channel or
-pattern to its subscription callback. By default, hiredis ignores acknowledgments with no
-matching subscription. Set `options.options |= REDIS_OPT_UNSUBSCRIBE_CALLBACK` before calling
-`redisAsyncConnectWithOptions` to receive each unmatched acknowledgment via the callback
-and `privdata` passed to the unsubscribe command. This includes a nil name when unsubscribing
-from an empty set without arguments.
+The async API accepts **UNSUBSCRIBE** and **PUNSUBSCRIBE** only while the connection is in
+subscribed mode. Otherwise it returns `REDIS_ERR` without sending the command.
+Each active channel or pattern receives its acknowledgment through its subscription callback.
+If all names match, hiredis never queues the unsubscribe command callback, even for cleanup.
+
+By default, hiredis ignores unmatched acknowledgments. Set
+`options.options |= REDIS_OPT_UNSUBSCRIBE_CALLBACK` before `redisAsyncConnectWithOptions` to
+receive each one through the unsubscribe command callback. This includes the nil name in
+the reply to `PUNSUBSCRIBE` without arguments when only channels are subscribed.
 
 For example, with only `A` subscribed, `UNSUBSCRIBE A A B` calls the subscription callback
 for the first `A`. With the option enabled, the command callback then receives the second
-`A` and `B`, in that order. Keep its `privdata` valid until the last reply.
+`A` and `B`, in that order. If the context is freed with unmatched replies still pending,
+the command callback receives one final `NULL` reply.
+
+The reply count reports remaining subscriptions. To manage the lifetime of `privdata`,
+track acknowledgments across both callbacks or use data that lives as long as the connection.
 
 ### Disconnecting
 
