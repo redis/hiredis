@@ -473,15 +473,16 @@ int redisvFormatCommand(char **target, const char *format, va_list ap) {
 
                 fmt_valid:
                     _l = (_p+1)-c;
-                    if (_l < sizeof(_format)-2) {
-                        memcpy(_format,c,_l);
-                        _format[_l] = '\0';
-                        newarg = sdscatvprintf(curarg,_format,_cpy);
-
-                        /* Update current position (note: outer blocks
-                         * increment c twice so compensate here) */
-                        c = _p-1;
+                    if (_l >= sizeof(_format)) {
+                        goto fmt_invalid;
                     }
+                    memcpy(_format,c,_l);
+                    _format[_l] = '\0';
+                    newarg = sdscatvprintf(curarg,_format,_cpy);
+
+                    /* Update current position (note: outer blocks
+                     * increment c twice so compensate here) */
+                    c = _p-1;
 
                     va_end(_cpy);
                     break;

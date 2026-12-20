@@ -365,6 +365,16 @@ static void test_format_commands(void) {
     len = redisFormatCommand(&cmd,"%-");
     test_cond(len == -1);
 
+    test("Format command with oversized printf format specifier: ");
+    len = redisFormatCommand(&cmd,"SET k %000000000000012d", 42);
+    test_cond(len == -1);
+    if (len >= 0) hi_free(cmd);
+
+    test("Format command with oversized printf format specifier containing space flag: ");
+    len = redisFormatCommand(&cmd,"SET k % 00000000000012d", 42);
+    test_cond(len == -1);
+    if (len >= 0) hi_free(cmd);
+
     const char *argv[3];
     argv[0] = "SET";
     argv[1] = "foo\0xxx";
