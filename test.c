@@ -949,6 +949,42 @@ static void test_reply_reader(void) {
     freeReplyObject(reply);
     redisReaderFree(reader);
 
+    test("Set error on empty RESP3 bignum: ");
+    reader = redisReaderCreate();
+    redisReaderFeed(reader,"(\r\n",3);
+    ret = redisReaderGetReply(reader,&reply);
+    test_cond(ret == REDIS_ERR &&
+              strcasecmp(reader->errstr,"Bad bignum value") == 0);
+    freeReplyObject(reply);
+    redisReaderFree(reader);
+
+    test("Set error on lone-minus RESP3 bignum: ");
+    reader = redisReaderCreate();
+    redisReaderFeed(reader,"(-\r\n",4);
+    ret = redisReaderGetReply(reader,&reply);
+    test_cond(ret == REDIS_ERR &&
+              strcasecmp(reader->errstr,"Bad bignum value") == 0);
+    freeReplyObject(reply);
+    redisReaderFree(reader);
+
+    test("Set error on bulk string without CRLF terminator: ");
+    reader = redisReaderCreate();
+    redisReaderFeed(reader,"$3\r\nabcXX",9);
+    ret = redisReaderGetReply(reader,&reply);
+    test_cond(ret == REDIS_ERR &&
+              strcasecmp(reader->errstr,"Bad bulk string terminator") == 0);
+    freeReplyObject(reply);
+    redisReaderFree(reader);
+
+    test("Set error on verbatim string without CRLF terminator: ");
+    reader = redisReaderCreate();
+    redisReaderFeed(reader,"=7\r\ntxt:abcXX",13);
+    ret = redisReaderGetReply(reader,&reply);
+    test_cond(ret == REDIS_ERR &&
+              strcasecmp(reader->errstr,"Bad bulk string terminator") == 0);
+    freeReplyObject(reply);
+    redisReaderFree(reader);
+
     test("Can parse RESP3 doubles in an array: ");
     reader = redisReaderCreate();
     redisReaderFeed(reader, "*1\r\n,3.14159265358979323846\r\n",29);

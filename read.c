@@ -409,7 +409,13 @@ static int processLineItem(redisReader *r) {
                 obj = (void*)REDIS_REPLY_BOOL;
         } else if (cur->type == REDIS_REPLY_BIGNUM) {
             /* Ensure all characters are decimal digits (with possible leading
-             * minus sign). */
+             * minus sign). An empty value or a lone minus sign is not a
+             * number and must not be accepted. */
+            if (len == 0 || (len == 1 && p[0] == '-')) {
+                __redisReaderSetError(r,REDIS_ERR_PROTOCOL,
+                        "Bad bignum value");
+                return REDIS_ERR;
+            }
             for (int i = 0; i < len; i++) {
                 /* XXX Consider: Allow leading '+'? Error on leading '0's? */
                 if (i == 0 && p[0] == '-') continue;
@@ -489,6 +495,14 @@ static int processBulkItem(redisReader *r) {
             /* Only continue when the buffer contains the entire bulk item. */
             bytelen += len+2; /* include \r\n */
             if (r->pos+bytelen <= r->len) {
+                /* The bulk payload must be followed by CRLF (RESP spec);
+                 * without this check any two bytes are silently swallowed,
+                 * which lets a malformed reply desynchronise the stream. */
+                if (s[2+len] != '\r' || s[3+len] != '\n') {
+                    __redisReaderSetError(r,REDIS_ERR_PROTOCOL,
+                            "Bad bulk string terminator");
+                    return REDIS_ERR;
+                }
                 if ((cur->type == REDIS_REPLY_VERB && len < 4) ||
                     (cur->type == REDIS_REPLY_VERB && s[5] != ':'))
                 {
