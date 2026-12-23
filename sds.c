@@ -438,7 +438,8 @@ int sdsll2str(char *s, long long value) {
 
     /* Generate the string representation, this method produces
      * an reversed string. */
-    v = (value < 0) ? -value : value;
+    v = (value < 0) ? 0ULL - (unsigned long long)value
+        : (unsigned long long)value;
     p = s;
     do {
         *p++ = '0'+(v%10);
