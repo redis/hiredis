@@ -37,6 +37,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <ctype.h>
+#include <limits.h>
 
 #include "hiredis.h"
 #include "net.h"
@@ -597,15 +598,20 @@ long long redisFormatSdsCommandArgv(sds *target, int argc, const char **argv,
     unsigned long long totlen, len;
     int j;
 
-    /* Abort on a NULL target */
-    if (target == NULL)
+    /* Abort on a NULL target or a negative argument count */
+    if (target == NULL || argc < 0)
         return -1;
 
-    /* Calculate our total size */
+    /* Calculate our total size, rejecting lengths that would overflow
+     * the total (bulklen() itself wraps for len near SIZE_MAX). */
     totlen = 1+countDigits(argc)+2;
     for (j = 0; j < argc; j++) {
+        size_t bulk;
         len = argvlen ? argvlen[j] : strlen(argv[j]);
-        totlen += bulklen(len);
+        bulk = bulklen(len);
+        if (bulk < len || totlen > (unsigned long long)LLONG_MAX - bulk)
+            return -1;
+        totlen += bulk;
     }
 
     /* Use an SDS string for command construction */
@@ -652,15 +658,21 @@ long long redisFormatCommandArgv(char **target, int argc, const char **argv, con
     size_t len, totlen;
     int j;
 
-    /* Abort on a NULL target */
-    if (target == NULL)
+    /* Abort on a NULL target or a negative argument count */
+    if (target == NULL || argc < 0)
         return -1;
 
-    /* Calculate number of bytes needed for the command */
+    /* Calculate number of bytes needed for the command, rejecting
+     * lengths that would overflow the total (bulklen() itself wraps
+     * for len near SIZE_MAX, undersizing the allocation below). */
     totlen = 1+countDigits(argc)+2;
     for (j = 0; j < argc; j++) {
+        size_t bulk;
         len = argvlen ? argvlen[j] : strlen(argv[j]);
-        totlen += bulklen(len);
+        bulk = bulklen(len);
+        if (bulk < len || totlen > (size_t)LLONG_MAX - bulk)
+            return -1;
+        totlen += bulk;
     }
 
     /* Build the command at protocol level */
