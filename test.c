@@ -977,6 +977,61 @@ static void test_free_null(void) {
     test_cond(reply == NULL);
 }
 
+static void count_callback(redisAsyncContext *ac, void *reply, void *privdata) {
+    (void)ac;
+    (void)reply;
+    (*(int*)privdata)++;
+}
+
+/* Queue the first len bytes of cmd, without a server. Freeing the context runs
+ * the callback once for every channel that got registered. */
+static int queue_async_formatted_command(const char *cmd, size_t len, int *calls) {
+    redisOptions options = {0};
+    redisAsyncContext *ac;
+    int ret;
+
+    options.type = REDIS_CONN_USERFD;
+    options.endpoint.fd = REDIS_INVALID_FD;
+    assert((ac = redisAsyncConnectWithOptions(&options)) != NULL);
+
+    *calls = 0;
+    ret = redisAsyncFormattedCommand(ac, count_callback, calls, cmd, len);
+    redisAsyncFree(ac);
+    return ret;
+}
+
+static void test_async_formatted_command_length(void) {
+    const char *sub = "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n"
+                      "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+    const char *ping = "*1\r\n$4\r\nPING\r\n";
+    const char *junk = "*1\r\n$4\r\nPINGxx";
+    const char *huge = "*1\r\n$4294967300\r\nPING\r\n"; /* 2^32+4 */
+    size_t len = strlen(ping);
+    char *buf;
+    int calls;
+
+    test("Async formatted command does not need a NUL terminator: ");
+    assert((buf = hi_malloc(len)) != NULL);
+    memcpy(buf, ping, len);
+    test_cond(queue_async_formatted_command(buf, len, &calls) == REDIS_OK && calls == 1);
+    hi_free(buf);
+
+    test("Async formatted command is not parsed past its length: ");
+    test_cond(queue_async_formatted_command(sub, 26, &calls) == REDIS_OK && calls == 1);
+
+    test("Async formatted command with an incomplete argument is rejected: ");
+    test_cond(queue_async_formatted_command(ping, len-1, &calls) == REDIS_ERR && calls == 0);
+
+    test("Async formatted command with an unterminated argument is rejected: ");
+    test_cond(queue_async_formatted_command(junk, strlen(junk), &calls) == REDIS_ERR && calls == 0);
+
+    test("Async formatted subscribe with an incomplete channel is rejected: ");
+    test_cond(queue_async_formatted_command(sub, 25, &calls) == REDIS_ERR && calls == 0);
+
+    test("Async formatted command with an oversized argument length is rejected: ");
+    test_cond(queue_async_formatted_command(huge, strlen(huge), &calls) == REDIS_ERR && calls == 0);
+}
+
 static void *hi_malloc_fail(size_t size) {
     (void)size;
     return NULL;
@@ -2747,6 +2802,7 @@ int main(int argc, char **argv) {
     test_reply_reader();
     test_blocking_connection_errors();
     test_free_null();
+    test_async_formatted_command_length();
 #ifdef __linux__
     test_nonblocking_connect_error_queue();
 #endif

@@ -812,20 +812,39 @@ void redisAsyncHandleTimeout(redisAsyncContext *ac) {
     __redisAsyncDisconnect(ac);
 }
 
-/* Sets a pointer to the first argument and its length starting at p. Returns
- * the number of bytes to skip to get to the following argument. */
-static const char *nextArgument(const char *start, const char **str, size_t *len) {
-    const char *p = start;
-    if (p[0] != '$') {
-        p = strchr(p,'$');
-        if (p == NULL) return NULL;
+/* Sets a pointer to the first argument and its length starting at start,
+ * without reading at or past end. Returns a pointer to the following argument,
+ * or NULL when there is no complete argument left. */
+static const char *nextArgument(const char *start, const char *end, const char **str, size_t *len) {
+    const char *p = memchr(start,'$',end-start);
+    unsigned long long n = 0;
+
+    if (p == NULL) return NULL;
+
+    /* The length can't exceed what is left, so n can't overflow either. */
+    for (p++; p < end && *p >= '0' && *p <= '9'; p++) {
+        n = n*10+(*p-'0');
+        if (n > (size_t)(end-p)) return NULL;
     }
 
-    *len = (int)strtol(p+1,NULL,10);
-    p = strchr(p,'\r');
-    assert(p);
+    /* Both the length and the argument are terminated by "\r\n". */
+    if ((size_t)(end-p) < n+4 || memcmp(p,"\r\n",2) != 0 ||
+        memcmp(p+2+n,"\r\n",2) != 0) return NULL;
+
     *str = p+2;
-    return p+2+(*len)+2;
+    *len = (size_t)n;
+    return p+2+n+2;
+}
+
+/* Returns whether all the arguments starting at p are complete. */
+static int validArguments(const char *p, const char *end) {
+    const char *str;
+    size_t len;
+
+    while (memchr(p,'$',end-p) != NULL) {
+        if ((p = nextArgument(p,end,&str,&len)) == NULL) return 0;
+    }
+    return 1;
 }
 
 /* Helper function for the redisAsyncCommand* family of functions. Writes a
@@ -841,7 +860,7 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
     int pvariant, hasnext;
     const char *cstr, *astr;
     size_t clen, alen;
-    const char *p;
+    const char *p, *end = cmd+len;
     sds sname;
     int ret;
 
@@ -855,18 +874,21 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
     cb.unsubscribe_sent = 0;
 
     /* Find out which command will be appended. */
-    p = nextArgument(cmd,&cstr,&clen);
-    assert(p != NULL);
-    hasnext = (p[0] == '$');
+    p = nextArgument(cmd,end,&cstr,&clen);
+    if (p == NULL) return REDIS_ERR;
+    hasnext = (p < end && p[0] == '$');
     pvariant = (tolower(cstr[0]) == 'p') ? 1 : 0;
     cstr += pvariant;
     clen -= pvariant;
 
     if (hasnext && strncasecmp(cstr,"subscribe\r\n",11) == 0) {
+        /* Don't send channels to the server that we can't register. */
+        if (!validArguments(p,end)) return REDIS_ERR;
+
         c->flags |= REDIS_SUBSCRIBED;
 
         /* Add every channel/pattern to the list of subscription callbacks. */
-        while ((p = nextArgument(p,&astr,&alen)) != NULL) {
+        while ((p = nextArgument(p,end,&astr,&alen)) != NULL) {
             sname = sdsnewlen(astr,alen);
             if (sname == NULL)
                 goto oom;
@@ -891,6 +913,7 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
         /* It is only useful to call (P)UNSUBSCRIBE when the context is
          * subscribed to one or more channels or patterns. */
         if (!(c->flags & REDIS_SUBSCRIBED)) return REDIS_ERR;
+        if (!validArguments(p,end)) return REDIS_ERR;
 
         if (pvariant)
             cbdict = ac->sub.patterns;
@@ -900,7 +923,7 @@ static int __redisAsyncCommand(redisAsyncContext *ac, redisCallbackFn *fn, void 
         if (hasnext) {
             /* Send an unsubscribe with specific channels/patterns.
              * Bookkeeping the number of expected replies */
-            while ((p = nextArgument(p,&astr,&alen)) != NULL) {
+            while ((p = nextArgument(p,end,&astr,&alen)) != NULL) {
                 sname = sdsnewlen(astr,alen);
                 if (sname == NULL)
                     goto oom;
