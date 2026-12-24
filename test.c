@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <signal.h>
 #include <errno.h>
+#include <stdint.h>
 #include <limits.h>
 #include <math.h>
 
@@ -399,6 +400,20 @@ static void test_format_commands(void) {
     test_cond(strncmp(sds_cmd,"*3\r\n$3\r\nSET\r\n$7\r\nfoo\0xxx\r\n$3\r\nbar\r\n",len) == 0 &&
         len == 4+4+(3+2)+4+(7+2)+4+(3+2));
     sdsfree(sds_cmd);
+
+    test("Format command rejects negative argc and overflowing lengths: ");
+    {
+        size_t huge[1] = { SIZE_MAX - 8 };
+        /* On 64-bit, bulklen() of this length is exactly SIZE_MAX and must be
+         * rejected before it is subtracted from LLONG_MAX. */
+        size_t wrap[1] = { SIZE_MAX - 25 };
+        test_cond(redisFormatCommandArgv(&cmd,-1,NULL,NULL) == -1 &&
+                  redisFormatSdsCommandArgv(&sds_cmd,-1,NULL,NULL) == -1 &&
+                  redisFormatCommandArgv(&cmd,1,argv,huge) == -1 &&
+                  redisFormatSdsCommandArgv(&sds_cmd,1,argv,huge) == -1 &&
+                  redisFormatCommandArgv(&cmd,1,argv,wrap) == -1 &&
+                  redisFormatSdsCommandArgv(&sds_cmd,1,argv,wrap) == -1);
+    }
 }
 
 static void test_append_formatted_commands(struct config config) {
