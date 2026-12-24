@@ -2565,6 +2565,64 @@ static void test_async_polling(struct config config) {
 }
 /* End of Async polling_adapter driven tests */
 
+#ifdef __linux__
+static int unexpected_subscribe_replies;
+static void unexpected_subscribe_cb(redisAsyncContext *ac, void *r, void *privdata) {
+    redisReply *reply = r;
+    (void)ac; (void)privdata;
+    if (reply != NULL && reply->type == REDIS_REPLY_ARRAY && reply->elements >= 2 &&
+        reply->element[1]->type == REDIS_REPLY_STRING &&
+        strcmp(reply->element[1]->str, "A") == 0)
+        unexpected_subscribe_replies++;
+}
+
+/* A subscribe confirmation for a channel with no registered callback
+ * must be ignored, not dereference a NULL callback (issue #1393).
+ * Uses a loopback fake server, so no Redis instance is needed. */
+static void test_unexpected_subscribe_reply(void) {
+    int listener, server, i;
+    struct sockaddr_in addr;
+    socklen_t addrlen = sizeof(addr);
+    char buf[256];
+    const char *replies =
+        "*3\r\n$9\r\nsubscribe\r\n$1\r\nB\r\n:1\r\n"
+        "*3\r\n$9\r\nsubscribe\r\n$1\r\nA\r\n:1\r\n";
+    redisAsyncContext *ac;
+
+    test("Subscribe reply for unregistered channel is ignored: ");
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(listener, 1) == 0);
+    assert(getsockname(listener, (struct sockaddr *)&addr, &addrlen) == 0);
+
+    ac = redisAsyncConnect("127.0.0.1", ntohs(addr.sin_port));
+    assert(ac != NULL && ac->err == 0);
+    assert(redisPollAttach(ac) == REDIS_OK);
+    unexpected_subscribe_replies = 0;
+    assert(redisAsyncCommand(ac, unexpected_subscribe_cb, NULL,
+                             "SUBSCRIBE A") == REDIS_OK);
+
+    server = accept(listener, NULL, NULL);
+    assert(server >= 0);
+    for (i = 0; i < 50; i++)
+        redisPollTick(ac, 0.01);
+    assert(recv(server, buf, sizeof(buf), 0) > 0);
+    assert(send(server, replies, strlen(replies), 0) == (ssize_t)strlen(replies));
+    for (i = 0; i < 50 && unexpected_subscribe_replies == 0; i++)
+        redisPollTick(ac, 0.01);
+
+    test_cond(unexpected_subscribe_replies == 1 && ac->err == 0);
+    redisAsyncFree(ac);
+    close(server);
+    close(listener);
+}
+#endif /* __linux__ */
+
 #ifdef HIREDIS_TEST_SSL
 /* Connect to the SSL port with a context bound to an expected peer name.
  * Returns the (possibly errored) context; the caller inspects c->err. */
@@ -2749,6 +2807,7 @@ int main(int argc, char **argv) {
     test_free_null();
 #ifdef __linux__
     test_nonblocking_connect_error_queue();
+    test_unexpected_subscribe_reply();
 #endif
 
     printf("\nTesting against TCP connection (%s:%d):\n", cfg.tcp.host, cfg.tcp.port);
