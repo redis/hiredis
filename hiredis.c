@@ -609,7 +609,8 @@ long long redisFormatSdsCommandArgv(sds *target, int argc, const char **argv,
         size_t bulk;
         len = argvlen ? argvlen[j] : strlen(argv[j]);
         bulk = bulklen(len);
-        if (bulk < len || totlen > (unsigned long long)LLONG_MAX - bulk)
+        if (bulk < len || bulk > (size_t)LLONG_MAX ||
+            totlen > (unsigned long long)LLONG_MAX - bulk)
             return -1;
         totlen += bulk;
     }
@@ -670,7 +671,8 @@ long long redisFormatCommandArgv(char **target, int argc, const char **argv, con
         size_t bulk;
         len = argvlen ? argvlen[j] : strlen(argv[j]);
         bulk = bulklen(len);
-        if (bulk < len || totlen > (size_t)LLONG_MAX - bulk)
+        if (bulk < len || bulk > (size_t)LLONG_MAX ||
+            totlen > (size_t)LLONG_MAX - bulk)
             return -1;
         totlen += bulk;
     }

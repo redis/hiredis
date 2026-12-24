@@ -404,10 +404,15 @@ static void test_format_commands(void) {
     test("Format command rejects negative argc and overflowing lengths: ");
     {
         size_t huge[1] = { SIZE_MAX - 8 };
+        /* On 64-bit, bulklen() of this length is exactly SIZE_MAX and must be
+         * rejected before it is subtracted from LLONG_MAX. */
+        size_t wrap[1] = { SIZE_MAX - 25 };
         test_cond(redisFormatCommandArgv(&cmd,-1,NULL,NULL) == -1 &&
                   redisFormatSdsCommandArgv(&sds_cmd,-1,NULL,NULL) == -1 &&
                   redisFormatCommandArgv(&cmd,1,argv,huge) == -1 &&
-                  redisFormatSdsCommandArgv(&sds_cmd,1,argv,huge) == -1);
+                  redisFormatSdsCommandArgv(&sds_cmd,1,argv,huge) == -1 &&
+                  redisFormatCommandArgv(&cmd,1,argv,wrap) == -1 &&
+                  redisFormatSdsCommandArgv(&sds_cmd,1,argv,wrap) == -1);
     }
 }
 
