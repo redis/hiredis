@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <math.h>
 
 #ifdef __linux__
@@ -1662,7 +1663,13 @@ static void test_invalid_timeout_errors(struct config config) {
 
     test("Set error when an invalid timeout sec value is used during connect: ");
 
-    config.connect_timeout.tv_sec = (((LONG_MAX) - 999) / 1000) + 1;
+#if LONG_MAX > 2147483647L
+    config.connect_timeout.tv_sec = ((INT64_MAX - 999) / 1000) + 1;
+#else
+    /* A 32-bit tv_sec cannot exceed the int64 millisecond limit, so use
+     * a negative value, which is likewise rejected as invalid. */
+    config.connect_timeout.tv_sec = -1;
+#endif
     config.connect_timeout.tv_usec = 0;
 
     if (config.type == CONN_TCP || config.type == CONN_SSL) {
