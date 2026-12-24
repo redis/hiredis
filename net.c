@@ -38,6 +38,7 @@
 #include <string.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -279,24 +280,25 @@ int redisContextSetTcpUserTimeout(redisContext *c, unsigned int timeout) {
     return REDIS_OK;
 }
 
-#define __MAX_MSEC (((LONG_MAX) - 999) / 1000)
-
-static int redisContextTimeoutMsec(redisContext *c, long *result)
+static int redisContextTimeoutMsec(redisContext *c, int64_t *result)
 {
     const struct timeval *timeout = c->connect_timeout;
-    long msec = -1;
+    int64_t msec = -1;
 
     /* Only use timeout when not NULL. */
     if (timeout != NULL) {
-        if (timeout->tv_usec > 1000000 || timeout->tv_sec > __MAX_MSEC) {
+        if (timeout->tv_sec < 0 || timeout->tv_usec < 0 ||
+            timeout->tv_usec > 1000000 ||
+            timeout->tv_sec > (INT64_MAX - 999) / 1000) {
             __redisSetError(c, REDIS_ERR_IO, "Invalid timeout specified");
             *result = msec;
             return REDIS_ERR;
         }
 
-        msec = (timeout->tv_sec * 1000) + ((timeout->tv_usec + 999) / 1000);
+        msec = ((int64_t)timeout->tv_sec * 1000) +
+               ((timeout->tv_usec + 999) / 1000);
 
-        if (msec < 0 || msec > INT_MAX) {
+        if (msec > INT_MAX) {
             msec = INT_MAX;
         }
     }
@@ -305,21 +307,19 @@ static int redisContextTimeoutMsec(redisContext *c, long *result)
     return REDIS_OK;
 }
 
-static long redisPollMillis(void) {
+static int64_t redisPollMillis(void) {
 #ifndef _MSC_VER
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec * 1000) + now.tv_nsec / 1000000;
+    return ((int64_t)now.tv_sec * 1000) + now.tv_nsec / 1000000;
 #else
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    return (((long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10;
+    return (int64_t)GetTickCount64();
 #endif
 }
 
-static int redisContextWaitReady(redisContext *c, long msec) {
+static int redisContextWaitReady(redisContext *c, int64_t msec) {
     struct pollfd wfd;
-    long end;
+    int64_t end;
     int res;
 
     if (errno != EINPROGRESS) {
@@ -335,7 +335,7 @@ static int redisContextWaitReady(redisContext *c, long msec) {
     for (;;) {
         int completed = 0;
 
-        res = poll(&wfd, 1, msec);
+        res = poll(&wfd, 1, msec > INT_MAX ? INT_MAX : (int)msec);
         if (res < 0 && errno != EINTR) {
             __redisSetErrorFromErrno(c, REDIS_ERR_IO, "poll(2)");
             redisNetClose(c);
@@ -359,7 +359,7 @@ static int redisContextWaitReady(redisContext *c, long msec) {
         }
 
         if (msec >= 0) {
-            long now = redisPollMillis();
+            int64_t now = redisPollMillis();
 
             if (now >= end) {
                 errno = ETIMEDOUT;
@@ -513,7 +513,7 @@ static int _redisContextConnectTcp(redisContext *c, const char *addr, int port,
     int blocking = (c->flags & REDIS_BLOCK);
     int reuseaddr = (c->flags & REDIS_REUSEADDR);
     int reuses = 0;
-    long timeout_msec = -1;
+    int64_t timeout_msec = -1;
 
     servinfo = NULL;
     c->connection_type = REDIS_CONN_TCP;
@@ -708,7 +708,7 @@ int redisContextConnectUnix(redisContext *c, const char *path, const struct time
 #ifndef _WIN32
     int blocking = (c->flags & REDIS_BLOCK);
     struct sockaddr_un *sa;
-    long timeout_msec = -1;
+    int64_t timeout_msec = -1;
 
     if (redisCreateSocket(c,AF_UNIX) < 0)
         return REDIS_ERR;
