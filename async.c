@@ -558,13 +558,13 @@ static int redisIsSubscribeReply(redisReply *reply) {
     }
 
     /* Get the string/len moving past 'p' if needed */
-    off = tolower(reply->element[0]->str[0]) == 'p';
+    off = tolower((unsigned char)reply->element[0]->str[0]) == 'p';
     str = reply->element[0]->str + off;
     len = reply->element[0]->len - off;
 
-    return !strncasecmp(str, "subscribe", len) ||
-           !strncasecmp(str, "message", len) ||
-           !strncasecmp(str, "unsubscribe", len);
+    return (len == sizeof("subscribe") - 1 && !strncasecmp(str, "subscribe", len)) ||
+           (len == sizeof("message") - 1 && !strncasecmp(str, "message", len)) ||
+           (len == sizeof("unsubscribe") - 1 && !strncasecmp(str, "unsubscribe", len));
 }
 
 void redisProcessCallbacks(redisAsyncContext *ac) {

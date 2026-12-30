@@ -25,6 +25,7 @@
 
 #include "hiredis.h"
 #include "async.h"
+#include "async_private.h"
 #include "adapters/poll.h"
 #ifdef HIREDIS_TEST_SSL
 #include "hiredis_ssl.h"
@@ -975,6 +976,87 @@ static void test_free_null(void) {
     test("Don't fail when freeReplyObject is passed a NULL value: ");
     freeReplyObject(reply);
     test_cond(reply == NULL);
+}
+
+struct async_push_test_state {
+    int push_count;
+    int cmd_count;
+    int cmd_got_pong;
+    int sub_count;
+};
+
+static void async_push_test_push_cb(redisAsyncContext *ac, void *r) {
+    struct async_push_test_state *st = ac->data;
+    redisReply *reply = r;
+    if (reply != NULL && reply->type == REDIS_REPLY_PUSH) {
+        st->push_count++;
+    }
+}
+
+static void async_push_test_cmd_cb(redisAsyncContext *ac, void *r, void *privdata) {
+    struct async_push_test_state *st = privdata;
+    redisReply *reply = r;
+    (void)ac;
+    st->cmd_count++;
+    if (reply != NULL && reply->type == REDIS_REPLY_STATUS &&
+        strcmp(reply->str, "PONG") == 0) {
+        st->cmd_got_pong++;
+    }
+}
+
+static void async_push_test_sub_cb(redisAsyncContext *ac, void *r, void *privdata) {
+    struct async_push_test_state *st = privdata;
+    (void)ac;
+    if (r != NULL) {
+        st->sub_count++;
+    }
+}
+
+static void test_async_push_subscribe_matching(void) {
+    struct async_push_test_state st = {0};
+    redisOptions options = {0};
+    redisAsyncContext *ac;
+    const char non_sub_pushes[] =
+        ">2\r\n$7\r\nsubscri\r\n$3\r\nfoo\r\n"
+        ">2\r\n$7\r\npmessag\r\n$3\r\nfoo\r\n"
+        ">2\r\n$7\r\nunsubsc\r\n$3\r\nfoo\r\n"
+        ">2\r\n$7\r\npunsubs\r\n$3\r\nfoo\r\n"
+        ">2\r\n$9\r\nmessage\0x\r\n$3\r\nfoo\r\n"
+        "+PONG\r\n";
+    const char valid_sub_pushes[] =
+        ">3\r\n$9\r\nsubscribe\r\n$4\r\nchan\r\n:1\r\n"
+        ">3\r\n$7\r\nMESSAGE\r\n$4\r\nchan\r\n$2\r\nhi\r\n"
+        ">3\r\n$11\r\nunsubscribe\r\n$4\r\nchan\r\n:0\r\n"
+        ">3\r\n$10\r\npsubscribe\r\n$2\r\nc*\r\n:1\r\n"
+        ">4\r\n$8\r\npmessage\r\n$2\r\nc*\r\n$4\r\nchan\r\n$2\r\nhi\r\n"
+        ">3\r\n$12\r\npunsubscribe\r\n$2\r\nc*\r\n:0\r\n";
+
+    options.type = REDIS_CONN_USERFD;
+    options.endpoint.fd = REDIS_INVALID_FD;
+    options.async_push_cb = async_push_test_push_cb;
+
+    ac = redisAsyncConnectWithOptions(&options);
+    assert(ac != NULL && ac->err == 0);
+    ac->data = &st;
+
+    test("Spontaneous RESP3 pushes with subscribe/message prefixes invoke push callback: ");
+    assert(redisAsyncCommand(ac, async_push_test_cmd_cb, &st, "PING") == REDIS_OK);
+    assert(redisReaderFeed(ac->c.reader, non_sub_pushes,
+                           sizeof(non_sub_pushes) - 1) == REDIS_OK);
+    redisProcessCallbacks(ac);
+    test_cond(st.push_count == 5 && st.cmd_count == 1 && st.cmd_got_pong == 1);
+
+    test("Valid RESP3 subscribe/message/unsubscribe pushes route to subscribe callback: ");
+    assert(redisAsyncCommand(ac, async_push_test_sub_cb, &st, "SUBSCRIBE chan") == REDIS_OK);
+    assert(redisAsyncCommand(ac, async_push_test_sub_cb, &st, "UNSUBSCRIBE chan") == REDIS_OK);
+    assert(redisAsyncCommand(ac, async_push_test_sub_cb, &st, "PSUBSCRIBE c*") == REDIS_OK);
+    assert(redisAsyncCommand(ac, async_push_test_sub_cb, &st, "PUNSUBSCRIBE c*") == REDIS_OK);
+    assert(redisReaderFeed(ac->c.reader, valid_sub_pushes,
+                           sizeof(valid_sub_pushes) - 1) == REDIS_OK);
+    redisProcessCallbacks(ac);
+    test_cond(st.push_count == 5 && st.sub_count == 6);
+
+    redisAsyncFree(ac);
 }
 
 static void *hi_malloc_fail(size_t size) {
@@ -2747,6 +2829,7 @@ int main(int argc, char **argv) {
     test_reply_reader();
     test_blocking_connection_errors();
     test_free_null();
+    test_async_push_subscribe_matching();
 #ifdef __linux__
     test_nonblocking_connect_error_queue();
 #endif
