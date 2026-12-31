@@ -82,7 +82,7 @@ static void __redisReaderSetError(redisReader *r, int type, const char *str) {
     /* Clear input buffer on errors. */
     sdsfree(r->buf);
     r->buf = NULL;
-    r->pos = r->len = 0;
+    r->pos = r->len = r->scanpos = 0;
 
     /* Reset task stack. */
     r->ridx = -1;
@@ -246,15 +246,23 @@ static int string2ll(const char *s, size_t slen, long long *value) {
 static char *readLine(redisReader *r, int *_len) {
     char *p, *s;
     int len;
+    size_t start;
 
     p = r->buf+r->pos;
-    s = seekNewline(p,(r->len-r->pos));
+    /* Resume where the previous scan of this line stopped, backing up
+     * one byte so a \r\n split across feeds is still found. Without
+     * this, an incomplete line is rescanned from its start on every
+     * feed, which is quadratic in the line length. */
+    start = r->scanpos > r->pos ? r->scanpos-1 : r->pos;
+    s = seekNewline(r->buf+start,(r->len-start));
     if (s != NULL) {
         len = s-(r->buf+r->pos);
         r->pos += len+2; /* skip \r\n */
+        r->scanpos = r->pos;
         if (_len) *_len = len;
         return p;
     }
+    r->scanpos = r->len;
     return NULL;
 }
 
@@ -459,9 +467,13 @@ static int processBulkItem(redisReader *r) {
     long long len;
     unsigned long bytelen;
     int success = 0;
+    size_t start;
 
     p = r->buf+r->pos;
-    s = seekNewline(p,r->len-r->pos);
+    /* Resume the header scan as in readLine(), so an incomplete bulk
+     * header is not rescanned from its start on every feed. */
+    start = r->scanpos > r->pos ? r->scanpos-1 : r->pos;
+    s = seekNewline(r->buf+start,r->len-start);
     if (s != NULL) {
         p = r->buf+r->pos;
         bytelen = s-(r->buf+r->pos)+2; /* include \r\n */
@@ -513,12 +525,21 @@ static int processBulkItem(redisReader *r) {
             }
 
             r->pos += bytelen;
+            r->scanpos = r->pos;
 
             /* Set reply if this is the root object. */
             if (r->ridx == 0) r->reply = obj;
             moveToNextTask(r);
             return REDIS_OK;
         }
+
+        /* The header is complete but the payload is not, and the
+         * header is parsed again on the next call, so the scan
+         * offset must not be kept past it. A valid header is a
+         * short length, so rescanning it stays cheap. */
+        r->scanpos = r->pos;
+    } else {
+        r->scanpos = r->len;
     }
 
     return REDIS_ERR;
@@ -802,6 +823,7 @@ int redisReaderFeed(redisReader *r, const char *buf, size_t len) {
             if (r->buf == 0) goto oom;
 
             r->pos = 0;
+            r->scanpos = 0;
         }
 
         newbuf = sdscatlen(r->buf,buf,len);
@@ -854,6 +876,7 @@ int redisReaderGetReply(redisReader *r, void **reply) {
      * doing unnecessary calls to memmove() in sds.c. */
     if (r->pos >= 1024) {
         if (sdsrange(r->buf,r->pos,-1) < 0) return REDIS_ERR;
+        r->scanpos = r->scanpos > r->pos ? r->scanpos-r->pos : 0;
         r->pos = 0;
         r->len = sdslen(r->buf);
     }
