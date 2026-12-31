@@ -115,6 +115,8 @@ typedef struct redisReader {
     void *privdata;
 
     int maxdepth; /* Max nested aggregate reply depth */
+    size_t scanpos; /* Offset up to which the current line was already
+                       scanned for \r\n without finding it */
 } redisReader;
 
 /* Public API for the protocol parser. */
