@@ -478,6 +478,13 @@ static int processBulkItem(redisReader *r) {
             return REDIS_ERR;
         }
 
+        if (len == -1 && cur->type == REDIS_REPLY_VERB) {
+            /* RESP3 has no null verbatim string; null is "_". */
+            __redisReaderSetError(r,REDIS_ERR_PROTOCOL,
+                    "Verbatim string length must not be negative");
+            return REDIS_ERR;
+        }
+
         if (len == -1) {
             /* The nil object can always be created. */
             if (r->fn && r->fn->createNil)

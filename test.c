@@ -712,6 +712,13 @@ static void test_reply_reader(void) {
     freeReplyObject(reply);
     redisReaderFree(reader);
 
+    test("RESP3 verbatim strings cannot be nil: ");
+    reader = redisReaderCreate();
+    redisReaderFeed(reader,(char*)"=-1\r\n",5);
+    ret = redisReaderGetReply(reader,&reply);
+    test_cond(ret == REDIS_ERR && reader->err == REDIS_ERR_PROTOCOL);
+    redisReaderFree(reader);
+
     /* RESP3 push messages (Github issue #815) */
     test("Can parse RESP3 push messages: ");
     reader = redisReaderCreate();
